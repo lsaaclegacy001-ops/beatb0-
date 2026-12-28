@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deriv Demo Bot</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:system-ui,sans-serif;max-width:480px;margin:auto;padding:16px}
+label{display:block;margin-top:10px}
+input,button{width:100%;box-sizing:border-box;padding:12px;font-size:16px;margin-top:4px}
+#log{white-space:pre-wrap;font-size:13px;margin-top:12px}
+</style></head><body>
+<h2>Deriv Demo Bot</h2>
+<label>App ID<input id="app" autocomplete="off"></label>
+<label>API token (trade scope)<input id="token" type="password" autocomplete="off"></label>
+<label>Stake<input id="stake" type="number" value="1" min="0.35" step="0.01"></label>
+<label>Stop loss<input id="sl" type="number" value="10" min="1"></label>
+<label>Take profit<input id="tp" type="number" value="10" min="1"></label>
+<label>Max trades<input id="max" type="number" value="20" min="1"></label>
+<button id="start">Start (demo only)</button>
+<button id="stop">Stop</button>
+<h3 id="status">Stopped</h3>
+<div id="log"></div>
+<script>
+const API = 'https://api.derivws.com/trading/v1/options/accounts';
+const SYMBOL = 'R_100';
+let ws, ping, running = false, starting = false, busy = false;
+let prices = [], pnl = 0, trades = 0, cfg, currency;
+const $ = id => document.getElementById(id);
+const log = m => $('log').textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + $('log').textContent;
+const send = o => ws.readyState === 1 && ws.send(JSON.stringify(o));
+const status = () => $('status').textContent =
+  (running ? 'Running' : 'Stopped') + ' | Trades ' + trades + ' | P/L ' + pnl.toFixed(2);
+
+function stop(reason) {
+  if (!running) return;
+  running = false;
+  log('Stopped: ' + reason);
+  status();
+  if (!busy) ws.close();   // if a trade is open, wait for its result
+}
+
+async function call(url, options) {
+  const r = await fetch(url, options);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + JSON.stringify(j.errors || j));
+  return j;
+}
+
+async function start() {
+  if (running || starting || busy) return;
+  cfg = { stake:+$('stake').value, sl:+$('sl').value, tp:+$('tp').value, max:+$('max').value };
+  if (!(cfg.stake > 0 && cfg.sl >= cfg.stake && cfg.tp > 0 && cfg.max >= 1))
+    return log('Check settings. Stop loss must be at least the stake.');
+  starting = true;
+  try {
+    const headers = {
+      'Authorization': 'Bearer ' + $('token').value.trim(),
+      'Deriv-App-ID': $('app').value.trim()
+    };
+    const list = await call(API, { headers });
+    const demo = [].concat(list.data || []).find(a => a.account_type === 'demo');
+    if (!demo) throw new Error('No demo Options account found.');
+    currency = demo.currency || 'USD';
+    const otp = await call(API + '/' + demo.account_id + '/otp', { method:'POST', headers });
+    if (!otp.data.url.includes('/ws/demo')) throw new Error('Not a demo connection.');
+    prices = []; pnl = 0; trades = 0;
+    ws = new WebSocket(otp.data.url);
+    ws.onopen = () => {
+      running = true; status(); log('Connected to demo account');
+      send({ ticks: SYMBOL, subscribe: 1 });
+      ping = setInterval(() => send({ ping: 1 }), 30000);
+    };
+    ws.onmessage = e => handle(JSON.parse(e.data));
+    ws.onclose = () => {
+      clearInterval(ping);
+      if (busy) log('Connection lost with a trade open. Check your Deriv statement.');
+      running = busy = false; status(); log('Disconnected');
+    };
+  } catch (err) {
+    log('Error: ' + err.message);
+  }
+  starting = false;
+}
+
+function ema(n) {
+  const k = 2 / (n + 1);
+  return prices.reduce((a, p) => p * k + a * (1 - k));
+}
+
+let lastSide = 0;
+function handle(m) {
+  if (m.error) {
+    log('Deriv error: ' + m.error.message);
+    if (m.msg_type === 'buy' || m.msg_type === 'proposal') busy = false;
+    return stop('error');
+  }
+  if (m.msg_type === 'tick') {
+    prices.push(m.tick.quote);
+    if (prices.length > 100) prices.shift();
+    if (prices.length < 30) { lastSide = 0; return; }
+    const side = Math.sign(ema(9) - ema(21));
+    const crossed = lastSide !== 0 && side !== 0 && side !== lastSide;
+    if (side !== 0) lastSide = side;
+    if (!running || busy || !crossed) return;
+    busy = true;
+    send({ proposal:1, amount:cfg.stake, basis:'stake', currency,
+           contract_type: side > 0 ? 'CALL' : 'PUT',
+           duration:5, duration_unit:'t', underlying_symbol:SYMBOL });
+  }
+  if (m.msg_type === 'proposal') {
+    if (!running) { busy = false; ws.close(); return; }
+    send({ buy: m.proposal.id, price: m.proposal.ask_price });
+  }
+  if (m.msg_type === 'buy') {
+    trades++; status();
+    log('Bought: ' + m.buy.longcode);
+    send({ proposal_open_contract:1, contract_id:m.buy.contract_id, subscribe:1 });
+  }
+  if (m.msg_type === 'proposal_open_contract' && busy && m.proposal_open_contract.is_sold) {
+    const profit = +m.proposal_open_contract.profit;
+    pnl += profit; busy = false; status();
+    log((profit > 0 ? 'Won ' : 'Lost ') + profit.toFixed(2));
+    if (!running) return ws.close();
+    if (pnl - cfg.stake < -cfg.sl) stop('stop loss');
+    else if (pnl >= cfg.tp) stop('take profit');
+    else if (trades >= cfg.max) stop('max trades');
+  }
+}
+
+$('start').onclick = start;
+$('stop').onclick = () => stop('you pressed Stop');
+</script>
+</body></html>
